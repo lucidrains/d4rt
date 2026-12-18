@@ -11,12 +11,21 @@ from x_transformers import Encoder, CrossAttender, Attention, FeedForward
 
 from x_mlps_pytorch import create_mlp
 
+from d4rt.world_rope import (
+    WorldRoPE,
+    build_camera_cache,
+    camera_to_local_rays,
+    combine_view_time_mask,
+    safe_row_mask
+)
+
 # ein notation
 
 import einx
 from einops import rearrange, repeat
 from einops.layers.torch import Rearrange
 from torch_einops_utils import pack_with_inverse, lens_to_mask, maybe, pad_right_ndim_to, pad_right_at_dim, tree_map_tensor
+from torch_einops_utils.shape import shape, size, is_shape
 
 # constants
 
@@ -40,6 +49,9 @@ class VideoEncoderIntermediates(NamedTuple):
 def exists(v):
     return v is not None
 
+def default(v, d):
+    return v if exists(v) else d
+
 def divisible_by(num, den):
     return (num % den) == 0
 
@@ -49,10 +61,11 @@ def l2norm(t):
 # function for the patch embedding in the query
 
 def extract_patches(
-    video,      # float[b t c h w]
-    coors,      # int[b q 2]
-    time_src,   # int[b q]
-    patch_size
+    video,          # float[b t c h w] | float[b v t c h w]
+    coors,          # int[b q 2]
+    time_src,       # int[b q]
+    patch_size,
+    view_src = None # int[b q]
 ):
     b, q, p, device = *time_src.shape, patch_size, video.device
 
@@ -69,7 +82,13 @@ def extract_patches(
     y = rearrange(y, 'b q -> b q 1 1') + dy
     x = rearrange(x, 'b q -> b q 1 1') + dx
 
-    patches = padded_video[batch_inds, time_inds, :, y, x]
+    if is_shape(video, 'b v t c h w'):
+        assert exists(view_src), '`view_src` must be provided for multi-view videos'
+        view_inds = rearrange(view_src, 'b q -> b q 1 1')
+        patches = padded_video[batch_inds, view_inds, time_inds, :, y, x]
+    else:
+        patches = padded_video[batch_inds, time_inds, :, y, x]
+
     return rearrange(patches, 'b q p1 p2 c -> b q c p1 p2')
 
 # sigreg
@@ -114,6 +133,13 @@ def calc_sigreg_loss(
 # classes
 
 LayerNormNoBias = partial(nn.LayerNorm, bias = False)
+
+def PatchToTokens(channels, patch_size, dim):
+    return Sequential(
+        Rearrange('... c (h p1) (w p2) -> ... (h w) (p1 p2 c)', p1 = patch_size, p2 = patch_size),
+        nn.Linear(channels * patch_size * patch_size, dim),
+        LayerNormNoBias(dim)
+    )
 
 class FourierEmbed(Module):
     def __init__(
@@ -215,35 +241,39 @@ class VideoEncoder(Module):
         ff_glu = True,
         attn_kwargs: dict = dict(),
         ff_kwargs: dict = dict(),
-        encode_spatial_motion = False
+        encode_spatial_motion = False,
+        max_views = 1,
+        cross_video_attn = None,
+        use_world_rope = None,
+        world_rope_kwargs: dict = dict()
     ):
         super().__init__()
 
+        has_multi_views = max_views > 1
+        cross_video_attn = default(cross_video_attn, has_multi_views)
+        use_world_rope = default(use_world_rope, has_multi_views and cross_video_attn)
+
+        assert not cross_video_attn or has_multi_views, '`max_views` must be > 1 to enable `cross_video_attn`'
+        assert not use_world_rope or (has_multi_views and cross_video_attn), '`use_world_rope` requires multiple views (`max_views > 1`) and `cross_video_attn = True`'
+
+        self.max_views = max_views
+        self.cross_video_attn = cross_video_attn
+        self.use_world_rope = use_world_rope
+
         self.time_causal_depth = time_causal_depth
-
-        dim_patch = channels * patch_size * patch_size
-
-        self.patch_to_tokens = Sequential(
-            Rearrange('b t c (h p1) (w p2) -> b t (h w) (p1 p2 c)', p1 = patch_size, p2 = patch_size),
-            nn.Linear(dim_patch, dim),
-            LayerNormNoBias(dim)
-        )
-
         self.patch_size = patch_size
+        self.encode_spatial_motion = encode_spatial_motion
+
+        self.patch_to_tokens = PatchToTokens(channels, patch_size, dim)
+        self.local_rays_to_tokens = PatchToTokens(3, patch_size, dim) if use_world_rope else None
+        self.motion_patch_to_tokens = PatchToTokens(channels, patch_size, dim) if encode_spatial_motion else None
 
         self.axial_pos_emb = Sequential(
             create_mlp(dim, depth = 2, dim_in = 3, activation = nn.SiLU(), bias = False),
             LayerNormNoBias(dim)
         )
 
-        self.encode_spatial_motion = encode_spatial_motion
-
-        if self.encode_spatial_motion:
-            self.motion_patch_to_tokens = Sequential(
-                Rearrange('b t c (h p1) (w p2) -> b t (h w) (p1 p2 c)', p1 = patch_size, p2 = patch_size),
-                nn.Linear(dim_patch, dim),
-                LayerNormNoBias(dim)
-            )
+        self.view_embed = nn.Parameter(torch.randn(max_views, dim) * 1e-2) if (cross_video_attn and not use_world_rope) else None
 
         self.layers = ModuleList([])
 
@@ -252,29 +282,53 @@ class VideoEncoder(Module):
 
             spatial_attn = Attention(dim = dim, dim_head = dim_head, heads = heads, **attn_kwargs)
 
+            cross_view_attn = None
+            if cross_video_attn:
+                cross_view_attn = (
+                    WorldRoPE(dim = dim, dim_head = dim_head, heads = heads, **world_rope_kwargs)
+                    if use_world_rope else
+                    Attention(dim = dim, dim_head = dim_head, heads = heads, **attn_kwargs)
+                )
+
             time_attn = Attention(dim = dim, dim_head = dim_head, heads = heads, causal = is_causal, **attn_kwargs)
 
             ff = FeedForward(dim = dim, glu = ff_glu, **ff_kwargs)
 
-            self.layers.append(ModuleList([spatial_attn, time_attn, ff]))
+            self.layers.append(ModuleList([spatial_attn, cross_view_attn, time_attn, ff]))
 
         self.norm = LayerNormNoBias(dim)
 
     def forward(
         self,
-        video,                  # float[b t c h w],
-        mask = None,            # bool[b t]
+        video,                  # float[b t c h w] | float[b v t c h w]
+        mask = None,            # bool[b t] | bool[b v t]
+        view_mask = None,       # bool[b v]
+        cameras = None,         # (intrinsics, w2c) or (intrinsics, rot, trans)
         return_hiddens = False
-    ): # float[b n d]
+    ): # float[b t s d] | float[b v t s d]
 
-        batch, time, channels, height, width = video.shape
+        is_multi_view = is_shape(video, 'b v t c h w')
+        assert is_multi_view or is_shape(video, 'b t c h w')
+
+        batch, time, height, width = shape(video, '[b] ... [t] c [h w]')
+        num_views = size(video, 'b [v] ...') if is_multi_view else 1
+
+        assert num_views <= self.max_views, f'got {num_views} views, but max_views is {self.max_views}'
+
         device, dtype = video.device, video.dtype
 
-        tokens = self.patch_to_tokens(video) # float[b t s d]
+        should_cross_view_attn = is_multi_view and num_views > 1 and self.cross_video_attn
+        should_world_rope = should_cross_view_attn and self.use_world_rope
+
+        assert not should_world_rope or exists(cameras), '`cameras` must be passed when WorldRoPE is enabled for multi-view cross-video attention'
+
+        tokens = self.patch_to_tokens(video) # float[b t s d] or float[b v t s d]
 
         # dynamic axial positional embedding
 
+        assert divisible_by(height, self.patch_size) and divisible_by(width, self.patch_size)
         h_patches, w_patches = height // self.patch_size, width // self.patch_size
+        num_patches = h_patches * w_patches
 
         time_coors = torch.arange(time, device = device, dtype = dtype)
         y_coors = torch.linspace(-1., 1., steps = h_patches, device = device, dtype = dtype)
@@ -287,36 +341,81 @@ class VideoEncoder(Module):
 
         tokens = tokens + pos_emb
 
+        # view conditioning: camera geometry + local rays (WorldRoPE) or learned view embed (pose-free)
+
+        camera_cache = None
+        view_emb = None
+
+        if should_world_rope:
+            camera_cache, clean_intrinsics = build_camera_cache(
+                cameras = cameras,
+                grid_size = (h_patches, w_patches),
+                patch_size = self.patch_size,
+                time = time,
+                view_mask = view_mask,
+                video_mask = mask,
+                repeat_motion = self.encode_spatial_motion
+            )
+
+            local_rays = camera_to_local_rays(clean_intrinsics, height, width).to(dtype)
+            view_emb = self.local_rays_to_tokens(local_rays)
+
+            if is_shape(view_emb, 'b v s d'):
+                view_emb = rearrange(view_emb, 'b v ... -> b v 1 ...')
+
+        elif should_cross_view_attn and exists(self.view_embed):
+            view_emb = rearrange(self.view_embed[:num_views], 'v d -> 1 v 1 1 d')
+
+        if exists(view_emb):
+            tokens = tokens + view_emb
+
         # maybe encode motion
 
+        time_mask = mask
+
         if self.encode_spatial_motion:
-            motion_video = video[:, 1:] - video[:, :-1]
+            motion_video = video[..., 1:, :, :, :] - video[..., :-1, :, :, :]
 
-            motion_tokens = self.motion_patch_to_tokens(motion_video)
-            motion_tokens = motion_tokens + pos_emb[:-1]
-            motion_tokens = pad_right_at_dim(motion_tokens, 1, dim = 1)
+            motion_tokens = self.motion_patch_to_tokens(motion_video) + pos_emb[:-1]
 
-            interleaved_tokens = stack((tokens, motion_tokens), dim = 2)
-            tokens = rearrange(interleaved_tokens, 'b t two ... -> b (t two) ...')
+            if exists(view_emb):
+                motion_tokens = motion_tokens + (view_emb if is_shape(view_emb, '... 1 s d') else view_emb[:, :, :-1])
 
-            if exists(mask):
-                motion_mask = mask[:, :-1] & mask[:, 1:]
-                motion_mask = pad_right_at_dim(motion_mask, 1, dim = 1, value = False)
+            motion_tokens = pad_right_at_dim(motion_tokens, 1, dim = -3)
 
-                interleaved_mask = stack((mask, motion_mask), dim = 2)
-                mask = rearrange(interleaved_mask, 'b t two -> b (t two)')
+            interleaved_tokens = stack((tokens, motion_tokens), dim = -3)
+            tokens = rearrange(interleaved_tokens, '... t two s d -> ... (t two) s d')
 
-        # expand mask for spatial attention if needed
+            if exists(time_mask):
+                motion_mask = time_mask[..., :-1] & time_mask[..., 1:]
+                motion_mask = pad_right_at_dim(motion_mask, 1, dim = -1, value = False)
 
-        if exists(mask):
-            mask = repeat(mask, 'b ... -> (b s) ...', s = tokens.shape[-2])
+                interleaved_mask = stack((time_mask, motion_mask), dim = -1)
+                time_mask = rearrange(interleaved_mask, '... t two -> ... (t two)')
+
+        # build masks for cross-view and temporal attention
+
+        cross_view_mask = None
+        if should_cross_view_attn:
+            cv_time_mask = time_mask if is_shape(time_mask, 'b v t') else None
+            cv_vt_mask = combine_view_time_mask(view_mask, cv_time_mask, num_views, size(tokens, '... [t] s d'))
+            cross_view_mask = repeat(cv_vt_mask, 'b v t -> (b t) (v s)', s = num_patches) if exists(cv_vt_mask) else None
+
+        if exists(time_mask):
+            if is_multi_view and is_shape(time_mask, 'b t'):
+                time_mask = repeat(time_mask, 'b t -> b v t', v = num_views)
+
+            time_mask = repeat(time_mask, '... t -> (... s) t', s = num_patches)
 
         # transformer layers
 
         hiddens = []
         last_causal_hidden = None
 
-        for ind, (spatial_attn, time_attn, ff) in enumerate(self.layers):
+        cv_kwargs = dict(camera_cache = camera_cache) if should_world_rope else dict()
+        safe_cv_mask = maybe(safe_row_mask)(cross_view_mask)
+
+        for ind, (spatial_attn, cross_view_attn, time_attn, ff) in enumerate(self.layers):
 
             # space attn
 
@@ -328,17 +427,33 @@ class VideoEncoder(Module):
 
             hiddens.append(tokens)
 
+            # cross view (cross video) attn
+
+            if should_cross_view_attn:
+                tokens = rearrange(tokens, 'b v t s d -> (b t) (v s) d')
+
+                cv_out = cross_view_attn(tokens, mask = safe_cv_mask, **cv_kwargs)
+
+                if exists(cross_view_mask):
+                    cv_out = einx.where('..., ... d, -> ... d', cross_view_mask, cv_out, 0.)
+
+                tokens = cv_out + tokens
+
+                tokens = rearrange(tokens, '(b t) (v s) d -> b v t s d', b = batch, v = num_views)
+
+                hiddens.append(tokens)
+
             # time attn
 
-            tokens = rearrange(tokens, 'b t s d -> b s t d')
+            tokens = rearrange(tokens, '... t s d -> ... s t d')
 
             tokens, inverse_pack = pack_with_inverse(tokens, '* t d')
 
-            tokens = time_attn(tokens,  mask = mask) + tokens
+            tokens = time_attn(tokens, mask = time_mask) + tokens
 
             tokens = inverse_pack(tokens)
 
-            tokens = rearrange(tokens, 'b s t d -> b t s d')
+            tokens = rearrange(tokens, '... s t d -> ... t s d')
 
             hiddens.append(tokens)
 
@@ -356,7 +471,7 @@ class VideoEncoder(Module):
         if self.encode_spatial_motion:
 
             def extract_frames(t):
-                frames, motion = rearrange(t, 'b (t two) ... -> two b t ...', two = 2)
+                frames, motion = rearrange(t, '... (t two) s d -> two ... t s d', two = 2)
                 return frames
 
             tokens, hiddens, last_causal_hidden = tree_map_tensor(extract_frames, (tokens, hiddens, last_causal_hidden))
@@ -382,6 +497,10 @@ class D4RT(Module):
         video_max_time_len,
         enc_depth,
         dec_depth,
+        video_max_views = 1,
+        cross_video_attn = None,
+        use_world_rope = None,
+        world_rope_kwargs: dict = dict(),
         video_time_causal_depth = 0,
         video_has_latent_ar_module = True,
         video_channels = 3,
@@ -401,6 +520,8 @@ class D4RT(Module):
     ):
         super().__init__()
 
+        has_multi_views = video_max_views > 1
+
         # to queries
 
         self.video_patch_size = video_patch_size
@@ -414,6 +535,10 @@ class D4RT(Module):
         self.time_src_embed = nn.Parameter(torch.randn(video_max_time_len, dim) * 1e-2)
         self.time_tgt_embed = nn.Parameter(torch.randn(video_max_time_len, dim) * 1e-2)
         self.time_camera_embed = nn.Parameter(torch.randn(video_max_time_len, dim) * 1e-2)
+
+        self.view_src_embed = nn.Parameter(torch.randn(video_max_views, dim) * 1e-2) if has_multi_views else None
+        self.view_camera_embed = nn.Parameter(torch.randn(video_max_views, dim) * 1e-2) if has_multi_views else None
+        self.context_view_embed = nn.Parameter(torch.randn(video_max_views, dim) * 1e-2) if has_multi_views else None
 
         self.norm_queries = LayerNormNoBias(dim)
 
@@ -430,8 +555,16 @@ class D4RT(Module):
             channels = video_channels,
             attn_kwargs = video_enc_attn_kwargs,
             ff_kwargs = video_enc_ff_kwargs,
-            encode_spatial_motion = encode_spatial_motion
+            encode_spatial_motion = encode_spatial_motion,
+            max_views = video_max_views,
+            cross_video_attn = cross_video_attn,
+            use_world_rope = use_world_rope,
+            world_rope_kwargs = world_rope_kwargs
         )
+
+        self.video_max_views = video_max_views
+        self.cross_video_attn = self.video_encoder.cross_video_attn
+        self.use_world_rope = self.video_encoder.use_world_rope
 
         self.video_has_latent_ar_module = video_has_latent_ar_module
         if self.video_has_latent_ar_module:
@@ -490,8 +623,12 @@ class D4RT(Module):
         time_src,
         time_tgt,
         time_camera,
-        video_lens,
-        query_lens
+        view_src = None,
+        view_camera = None,
+        video_lens = None,
+        view_lens = None,
+        query_lens = None,
+        cameras = None
     ):
         assert self.dec_use_flow_matching
 
@@ -519,7 +656,12 @@ class D4RT(Module):
                 time_src = time_src,
                 time_tgt = time_tgt,
                 time_camera = time_camera,
+                view_src = view_src,
+                view_camera = view_camera,
                 video_lens = video_lens,
+                view_lens = view_lens,
+                query_lens = query_lens,
+                cameras = cameras,
                 times = time,
                 noised_points = noised_points,
                 encoded_video = encoded_video,
@@ -541,16 +683,20 @@ class D4RT(Module):
 
     def forward(
         self,
-        video,                # float[b t c h w]
+        video,                # float[b t c h w] | float[b v t c h w]
         *,
         coors = None,         # int[b q 2]
         time_src = None,      # int[b q]
         time_tgt = None,      # int[b q]
         time_camera = None,   # int[b q]
+        view_src = None,      # int[b q]
+        view_camera = None,   # int[b q]
         queries = None,       # float[b q d]
         points = None,        # float[b q 3]
-        video_lens = None,    # int[b]
-        query_lens = None,    # int[b q]
+        video_lens = None,    # int[b] | int[b v]
+        view_lens = None,     # int[b]
+        query_lens = None,    # int[b]
+        cameras = None,       # (intrinsics, w2c) or (intrinsics, rot, trans)
         encoded_video = None,
         video_hiddens = None,
         times = None,
@@ -559,13 +705,31 @@ class D4RT(Module):
         return_intermediates = False,
         return_loss_breakdown = False
     ):
+        is_multi_view = is_shape(video, 'b v t c h w')
+        assert is_multi_view or is_shape(video, 'b t c h w')
+
         inferencing = not exists(points)
-        batch, max_time = video.shape[:2]
+        batch, max_time = shape(video, '[b] ... [t] c h w')
+        num_views = size(video, 'b [v] ...') if is_multi_view else 1
+
+        assert num_views <= self.video_max_views, f'got {num_views} views, but video_max_views is {self.video_max_views}'
 
         # route to another function if inferencing and decoder is doing flow matching
 
         if self.dec_use_flow_matching and inferencing and (not exists(noised_points) and not exists(times)):
-            return self.flow_matching_sample(video, coors = coors, time_src = time_src, time_tgt = time_tgt, time_camera = time_camera, video_lens = video_lens, query_lens = query_lens)
+            return self.flow_matching_sample(
+                video,
+                coors = coors,
+                time_src = time_src,
+                time_tgt = time_tgt,
+                time_camera = time_camera,
+                view_src = view_src,
+                view_camera = view_camera,
+                video_lens = video_lens,
+                view_lens = view_lens,
+                query_lens = query_lens,
+                cameras = cameras
+            )
 
         # embedding to queries
 
@@ -577,7 +741,11 @@ class D4RT(Module):
         if not exists(queries):
             patch_size = self.video_patch_size
 
-            patches = extract_patches(video, coors, time_src, patch_size)
+            if is_multi_view:
+                view_src = default(view_src, torch.zeros_like(time_src))
+                view_camera = default(view_camera, view_src)
+
+            patches = extract_patches(video, coors, time_src, patch_size, view_src = view_src)
 
             queries = (
                 self.to_query_patch_embed(patches) +
@@ -586,6 +754,13 @@ class D4RT(Module):
                 self.time_tgt_embed[time_tgt] +
                 self.time_camera_embed[time_camera]
             )
+
+            if is_multi_view and exists(self.view_src_embed):
+                queries = (
+                    queries +
+                    self.view_src_embed[view_src] +
+                    self.view_camera_embed[view_camera]
+                )
 
             queries = self.norm_queries(queries)
 
@@ -629,19 +804,30 @@ class D4RT(Module):
         # self attention
 
         video_mask = maybe(lens_to_mask)(video_lens, max_time)
+        view_mask = maybe(lens_to_mask)(view_lens, num_views) if is_multi_view else None
 
         video_encoder_intermediates = None
 
         if not exists(encoded_video):
-            encoded_video, video_encoder_intermediates = self.video_encoder(video, mask = video_mask, return_hiddens = True)
+            encoded_video, video_encoder_intermediates = self.video_encoder(
+                video,
+                mask = video_mask,
+                view_mask = view_mask,
+                cameras = cameras,
+                return_hiddens = True
+            )
             video_hiddens = video_encoder_intermediates.hiddens
 
-        global_spatial_repr, inverse_pack_spacetime = pack_with_inverse(encoded_video, 'b * d')
+        decoder_context = encoded_video
 
-        global_spatial_repr_mask = None
+        if is_multi_view and exists(self.context_view_embed):
+            decoder_context = einx.add('b v ... d, v d -> b v ... d', decoder_context, self.context_view_embed[:num_views])
 
-        if exists(video_mask):
-            global_spatial_repr_mask = repeat(video_mask, 'b t -> b (t s)', s = global_spatial_repr.shape[1] // video_mask.shape[1])
+        global_spatial_repr, inverse_pack_spacetime = pack_with_inverse(decoder_context, 'b * d')
+
+        num_patches = size(encoded_video, '... t [s] d')
+        ctx_mask = combine_view_time_mask(view_mask, video_mask, num_views, max_time) if is_multi_view else video_mask
+        global_spatial_repr_mask = repeat(ctx_mask, 'b ... -> b (... s)', s = num_patches) if exists(ctx_mask) else None
 
         # decoder cross attention
 
@@ -684,7 +870,10 @@ class D4RT(Module):
             last_causal_hidden = video_encoder_intermediates.last_causal_hidden if exists(video_encoder_intermediates) else None
 
             if exists(last_causal_hidden):
-                ar_loss, ar_loss_breakdown = self.video_latent_ar(last_causal_hidden, mask = video_mask)
+                ar_hiddens = rearrange(last_causal_hidden, '... t s d -> (...) t s d')
+                ar_mask = rearrange(ctx_mask, '... t -> (...) t') if exists(ctx_mask) else None
+
+                ar_loss, ar_loss_breakdown = self.video_latent_ar(ar_hiddens, mask = ar_mask)
 
         # total loss
 

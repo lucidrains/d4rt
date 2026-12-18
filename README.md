@@ -68,6 +68,66 @@ pred = model(
 assert pred.shape == (2, 5, 3)
 ```
 
+For multi-view videos with cross-video attention, [WorldRoPE](https://arxiv.org/abs/2610.16337) is enabled automatically when `video_max_views > 1` and `cross_video_attn = True` (default):
+
+```python
+import torch
+from torch import randn, randint
+from d4rt import D4RT
+
+model = D4RT(
+    dim = 512,
+    video_image_size = 128,
+    video_patch_size = 32,
+    video_max_time_len = 10,
+    video_max_views = 4,            # enables multi-view cross-video attention + WorldRoPE
+    enc_depth = 6,
+    dec_depth = 6
+)
+
+# multi-view videos: (batch, views, time, channels, height, width)
+
+videos = randn(2, 4, 10, 3, 128, 128)
+
+# calibrated cameras: static (b, v, ...) or time-varying (b, v, t, ...)
+# accepts (intrinsics, w2c) or (intrinsics, rotation, translation)
+
+intrinsics = torch.eye(3).expand(2, 4, 3, 3).clone()
+intrinsics[..., 0, 0] = 128.
+intrinsics[..., 1, 1] = 128.
+intrinsics[..., 0, 2] = 64.
+intrinsics[..., 1, 2] = 64.
+
+rotations = torch.eye(3).expand(2, 4, 3, 3).clone()
+translations = randn(2, 4, 3)
+translations[..., 2] = 2.5
+
+cameras = (intrinsics, rotations, translations)
+
+coors = randint(0, 128, (2, 5, 2))
+time_src = randint(0, 10, (2, 5))
+time_tgt = randint(0, 10, (2, 5))
+time_camera = randint(0, 10, (2, 5))
+view_src = randint(0, 4, (2, 5))
+view_camera = randint(0, 4, (2, 5))
+
+points = randn(2, 5, 3)
+
+loss = model(
+    videos,
+    cameras = cameras,
+    coors = coors,
+    time_src = time_src,
+    time_tgt = time_tgt,
+    time_camera = time_camera,
+    view_src = view_src,
+    view_camera = view_camera,
+    points = points
+)
+
+loss.backward()
+```
+
 ## contribute
 
 Just add your code and your tests in the `tests/` folder and run `pytest` in the project root
@@ -152,5 +212,17 @@ Vibing with attention models are welcomed
     archivePrefix = {arXiv},
     primaryClass = {cs.LG},
     url     = {https://arxiv.org/abs/2511.08544},
+}
+```
+
+```bibtex
+@misc{kim2026worldrope,
+    title   = {WorldRoPE: Probabilistic World-Centric Rotary Embedding for Multi-View Attention},
+    author  = {Mijeong Kim and Kyujin Lim and Bohyung Han},
+    year    = {2026},
+    eprint  = {2610.16337},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.CV},
+    url     = {https://arxiv.org/abs/2610.16337}
 }
 ```

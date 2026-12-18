@@ -1,6 +1,6 @@
 [project]
 name = "d4rt"
-version = "0.1.0"
+version = "0.2.0"
 description = "Implementation of D4RT, Efficiently Reconstructing Dynamic Scenes"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -26,7 +26,7 @@ dependencies = [
     "einx>=0.4.3",
     "einops>=0.8.1",
     "torch>=2.5",
-    "torch-einops-utils>=0.0.32",
+    "torch-einops-utils>=0.2.11",
     "x-transformers>=2.20.0",
     "x-mlp-pytorch"
 ]
